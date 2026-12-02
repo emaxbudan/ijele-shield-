@@ -15,6 +15,15 @@ export interface PoolState {
   total_policies: bigint;
   total_payouts: bigint;
   total_premiums: bigint;
+  pending_premiums: bigint;
+}
+
+export interface ContractConfig {
+  admin: string;
+  oracle: string;
+  token: string;
+  paused: boolean;
+  lead_time_secs: bigint;
 }
 
 export interface OnChainPolicy {
@@ -67,7 +76,37 @@ export async function fetchPoolState(): Promise<PoolState> {
     total_policies: toBigInt(raw.total_policies),
     total_payouts: toBigInt(raw.total_payouts),
     total_premiums: toBigInt(raw.total_premiums),
+    pending_premiums: toBigInt(raw.pending_premiums),
   };
+}
+
+export async function fetchContractConfig(): Promise<ContractConfig> {
+  const raw = await simulateContractRead<Record<string, unknown>>(
+    CONTRACT_ID,
+    "get_config"
+  );
+  return {
+    admin: String(raw.admin),
+    oracle: String(raw.oracle),
+    token: String(raw.token),
+    paused: Boolean(raw.paused),
+    lead_time_secs: toBigInt(raw.lead_time_secs),
+  };
+}
+
+export async function fetchQuotePremium(
+  triggerType: TriggerTypeKey,
+  thresholdScaled: number,
+  coverageStroops: bigint,
+  durationSecs: number
+): Promise<bigint> {
+  const raw = await simulateContractRead<unknown>(CONTRACT_ID, "quote_premium", [
+    triggerToScVal(triggerType),
+    nativeToScVal(BigInt(thresholdScaled), { type: "i64" }),
+    nativeToScVal(coverageStroops, { type: "i128" }),
+    nativeToScVal(BigInt(durationSecs), { type: "u64" }),
+  ]);
+  return toBigInt(raw);
 }
 
 export async function fetchLpShares(provider: string): Promise<bigint> {
@@ -91,13 +130,7 @@ export async function fetchTokenBalance(address: string): Promise<bigint> {
   return toBigInt(raw);
 }
 
-export async function fetchPolicy(policyId: number | bigint): Promise<OnChainPolicy> {
-  const raw = await simulateContractRead<Record<string, unknown>>(
-    CONTRACT_ID,
-    "get_policy",
-    [nativeToScVal(BigInt(policyId), { type: "u64" })]
-  );
-
+function parseOnChainPolicy(raw: Record<string, unknown>): OnChainPolicy {
   const obs = raw.observed_value;
   return {
     id: toBigInt(raw.id),
@@ -114,6 +147,31 @@ export async function fetchPolicy(policyId: number | bigint): Promise<OnChainPol
     status: parseEnumVariant(raw.status) as OnChainPolicy["status"],
     observed_value: obs === null || obs === undefined ? null : toBigInt(obs),
   };
+}
+
+export async function fetchPolicy(policyId: number | bigint): Promise<OnChainPolicy> {
+  const raw = await simulateContractRead<Record<string, unknown>>(
+    CONTRACT_ID,
+    "get_policy",
+    [nativeToScVal(BigInt(policyId), { type: "u64" })]
+  );
+  return parseOnChainPolicy(raw);
+}
+
+export async function fetchActivePolicies(
+  startId = 1,
+  limit = 20
+): Promise<OnChainPolicy[]> {
+  const rawList = await simulateContractRead<Record<string, unknown>[]>(
+    CONTRACT_ID,
+    "get_active_policies",
+    [
+      nativeToScVal(BigInt(startId), { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ]
+  );
+  if (!Array.isArray(rawList)) return [];
+  return rawList.map(parseOnChainPolicy).sort((a, b) => Number(b.id - a.id));
 }
 
 export async function fetchUserPolicies(holder: string): Promise<OnChainPolicy[]> {

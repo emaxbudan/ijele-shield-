@@ -10,13 +10,15 @@ import {
   ExternalLink,
   ChevronDown,
 } from "lucide-react";
-import { OnChainPolicy, fetchPolicy } from "@/lib/contract";
+import { OnChainPolicy, fetchPolicy, resolvePolicyViaFreighter } from "@/lib/contract";
 import { formatStroops } from "@/lib/regions";
-import { TOKEN_SYMBOL, getExplorerTxUrl } from "@/lib/stellar";
+import { EXPECTED_NETWORK, TOKEN_SYMBOL, getExplorerTxUrl } from "@/lib/stellar";
 
 interface PolicyListProps {
   address: string | null;
   policies: OnChainPolicy[];
+  activePolicies: OnChainPolicy[];
+  isOracle: boolean;
   loading: boolean;
   onRefresh: () => void;
 }
@@ -24,15 +26,20 @@ interface PolicyListProps {
 export function PolicyList({
   address,
   policies,
+  activePolicies,
+  isOracle,
   loading,
   onRefresh,
 }: PolicyListProps) {
+  const [viewMode, setViewMode] = useState<"mine" | "active">("mine");
   const [lookupId, setLookupId] = useState("");
   const [lookedUpPolicy, setLookedUpPolicy] = useState<OnChainPolicy | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
   const [settlingId, setSettlingId] = useState<string | null>(null);
-  const [oracleResult, setOracleResult] = useState<Record<string, { msg: string; txHash?: string }>>({});
+  const [oracleResult, setOracleResult] = useState<
+    Record<string, { msg: string; txHash?: string; pendingObservedValue?: number }>
+  >({});
   const [demoOpenId, setDemoOpenId] = useState<string | null>(null);
   const [demoValues, setDemoValues] = useState<Record<string, string>>({});
 
@@ -69,9 +76,6 @@ export function PolicyList({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           policyId: Number(policy.id),
-          lat: policy.latitude_e4 / 10_000,
-          lon: policy.longitude_e4 / 10_000,
-          triggerType: policy.trigger_type,
           demoOverrideValue: overrideVal,
         }),
       });
@@ -88,9 +92,15 @@ export function PolicyList({
             ? `Settled as ${data.status} (observed: ${data.humanValue} via ${data.source})`
             : data.message,
           txHash: data.txHash,
+          pendingObservedValue:
+            !data.submitted && typeof data.observedValue === "number"
+              ? data.observedValue
+              : undefined,
         },
       }));
-      onRefresh();
+      if (data.submitted) {
+        onRefresh();
+      }
     } catch (err) {
       setOracleResult((prev) => ({
         ...prev,
@@ -103,13 +113,68 @@ export function PolicyList({
     }
   };
 
+  const handleFreighterSettle = async (policy: OnChainPolicy, observedValue: number) => {
+    if (!address) return;
+    const pid = policy.id.toString();
+    setSettlingId(pid);
+    try {
+      const res = await resolvePolicyViaFreighter(address, policy.id, observedValue);
+      setOracleResult((prev) => ({
+        ...prev,
+        [pid]: {
+          msg: `Settled on-chain via Freighter (observed: ${(observedValue / 100).toFixed(2)})`,
+          txHash: res.hash,
+        },
+      }));
+      onRefresh();
+    } catch (err) {
+      setOracleResult((prev) => ({
+        ...prev,
+        [pid]: {
+          msg: err instanceof Error ? err.message : "Freighter settlement failed.",
+          pendingObservedValue: observedValue,
+        },
+      }));
+    } finally {
+      setSettlingId(null);
+    }
+  };
+
+  const baseList = viewMode === "active" ? activePolicies : policies;
   const displayedPolicies = lookedUpPolicy
-    ? [lookedUpPolicy, ...policies.filter((p) => p.id !== lookedUpPolicy.id)]
-    : policies;
+    ? [lookedUpPolicy, ...baseList.filter((p) => p.id !== lookedUpPolicy.id)]
+    : baseList;
 
   return (
     <div className="space-y-5">
-      {/* Lookup bar */}
+      {/* View toggle + Lookup bar */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900 p-1">
+          <button
+            type="button"
+            onClick={() => setViewMode("mine")}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              viewMode === "mine"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            My Policies ({policies.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("active")}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              viewMode === "active"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Active Pool Policies ({activePolicies.length})
+          </button>
+        </div>
+      </div>
+
       <form
         onSubmit={handleLookup}
         className="flex flex-col gap-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:flex-row sm:items-center"
@@ -135,20 +200,22 @@ export function PolicyList({
 
       {lookupError && <p className="text-xs text-rose-400">{lookupError}</p>}
 
-      {!address && displayedPolicies.length === 0 && (
+      {viewMode === "mine" && !address && displayedPolicies.length === 0 && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/40 p-8 text-center text-sm text-slate-400">
-          Connect your Freighter wallet to view your policies, or look up any Policy ID above.
+          Connect your Freighter wallet to view your policies, switch to{" "}
+          <strong>Active Pool Policies</strong>, or look up any Policy ID above.
         </div>
       )}
 
-      {address && loading && displayedPolicies.length === 0 && (
+      {loading && displayedPolicies.length === 0 && (
         <div className="h-32 animate-pulse rounded-2xl bg-slate-900/60" />
       )}
 
-      {address && !loading && displayedPolicies.length === 0 && (
+      {(viewMode === "active" || address) && !loading && displayedPolicies.length === 0 && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/40 p-8 text-center text-sm text-slate-400">
-          No policies found for this wallet yet. Switch to <strong>Buy Cover</strong> to mint your
-          first parametric policy.
+          {viewMode === "active"
+            ? "No active policies in the underwriting pool right now."
+            : "No policies found for this wallet yet. Switch to Buy Cover to mint your first parametric policy."}
         </div>
       )}
 
@@ -245,48 +312,64 @@ export function PolicyList({
                   )}
 
                   {/* Collapsible Testnet Demo Override */}
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setDemoOpenId(demoOpenId === pid ? null : pid)}
-                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
-                    >
-                      <ChevronDown
-                        className={`h-3 w-3 transition ${demoOpenId === pid ? "rotate-180" : ""}`}
-                      />
-                      Testnet Demo Oracle Override
-                    </button>
-                    {demoOpenId === pid && (
-                      <div className="mt-2 flex gap-2">
-                        <input
-                          type="number"
-                          step="0.1"
-                          placeholder={`Simulated ${unit} (e.g. ${
-                            p.trigger_type === "Drought" ? "2.5" : "85"
-                          })`}
-                          value={demoValues[pid] ?? ""}
-                          onChange={(e) =>
-                            setDemoValues((prev) => ({ ...prev, [pid]: e.target.value }))
-                          }
-                          className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                  {EXPECTED_NETWORK === "TESTNET" && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setDemoOpenId(demoOpenId === pid ? null : pid)}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+                      >
+                        <ChevronDown
+                          className={`h-3 w-3 transition ${demoOpenId === pid ? "rotate-180" : ""}`}
                         />
-                        <button
-                          type="button"
-                          disabled={settlingId === pid}
-                          onClick={() => handleSettle(p, true)}
-                          className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
-                        >
-                          Simulate
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                        Testnet Demo Oracle Override
+                      </button>
+                      {demoOpenId === pid && (
+                        <div className="mt-2 flex gap-2">
+                          <input
+                            type="number"
+                            step="0.1"
+                            placeholder={`Simulated ${unit} (e.g. ${
+                              p.trigger_type === "Drought" ? "2.5" : "85"
+                            })`}
+                            value={demoValues[pid] ?? ""}
+                            onChange={(e) =>
+                              setDemoValues((prev) => ({ ...prev, [pid]: e.target.value }))
+                            }
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={settlingId === pid}
+                            onClick={() => handleSettle(p, true)}
+                            className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                          >
+                            Simulate
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
               {statusRes && (
-                <div className="mt-3 rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-xs text-slate-200">
+                <div className="mt-3 space-y-2 rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-xs text-slate-200">
                   <div>{statusRes.msg}</div>
+                  {statusRes.pendingObservedValue !== undefined && address && (
+                    <button
+                      type="button"
+                      disabled={settlingId === pid}
+                      onClick={() =>
+                        handleFreighterSettle(p, statusRes.pendingObservedValue!)
+                      }
+                      className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      {isOracle
+                        ? "Sign & Settle via Freighter (Oracle)"
+                        : "Submit via Freighter"}
+                    </button>
+                  )}
                   {statusRes.txHash && (
                     <a
                       href={getExplorerTxUrl(statusRes.txHash)}

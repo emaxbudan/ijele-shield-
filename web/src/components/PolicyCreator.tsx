@@ -13,12 +13,13 @@ import {
 import {
   DURATION_OPTIONS,
   REGION_PRESETS,
+  THRESHOLD_BOUNDS,
   TriggerTypeKey,
   estimatePremiumStroops,
   formatStroops,
   parseXlmToStroops,
 } from "@/lib/regions";
-import { PoolState, purchasePolicy } from "@/lib/contract";
+import { PoolState, fetchQuotePremium, purchasePolicy } from "@/lib/contract";
 import { CONTRACT_ID, TOKEN_SYMBOL, getExplorerTxUrl } from "@/lib/stellar";
 import type { WeatherTelemetry } from "@/app/api/weather/route";
 
@@ -88,14 +89,63 @@ export function PolicyCreator({
   };
 
   useEffect(() => {
-    loadWeather(lat, lon);
+    const timer = setTimeout(() => {
+      void loadWeather(lat, lon);
+    }, 0);
+    return () => clearTimeout(timer);
   }, [lat, lon]);
 
   const coverageStroops = useMemo(() => parseXlmToStroops(coverageXlm), [coverageXlm]);
-  const premiumStroops = useMemo(
-    () => estimatePremiumStroops(triggerType, coverageStroops, durationSecs),
-    [triggerType, coverageStroops, durationSecs]
+  const fallbackPremiumStroops = useMemo(
+    () => estimatePremiumStroops(triggerType, threshold, coverageStroops, durationSecs),
+    [triggerType, threshold, coverageStroops, durationSecs]
   );
+
+  const [quoteResult, setQuoteResult] = useState<{ key: string; value: bigint } | null>(
+    null
+  );
+  const bounds = THRESHOLD_BOUNDS[triggerType];
+  const coordsValid =
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180;
+  const thresholdValid =
+    Number.isFinite(threshold) && threshold >= bounds.min && threshold <= bounds.max;
+  const quoteKey = `${triggerType}:${threshold}:${coverageStroops.toString()}:${durationSecs}`;
+
+  useEffect(() => {
+    if (!CONTRACT_ID || coverageStroops <= BigInt(0) || !thresholdValid) {
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const quoted = await fetchQuotePremium(
+          triggerType,
+          Math.round(threshold * 100),
+          coverageStroops,
+          durationSecs
+        );
+        if (!cancelled) setQuoteResult({ key: quoteKey, value: quoted });
+      } catch {
+        if (!cancelled) setQuoteResult(null);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [quoteKey, triggerType, threshold, thresholdValid, coverageStroops, durationSecs]);
+
+  const onChainPremium =
+    CONTRACT_ID && coverageStroops > BigInt(0) && thresholdValid && quoteResult?.key === quoteKey
+      ? quoteResult.value
+      : null;
+  const premiumStroops = onChainPremium ?? fallbackPremiumStroops;
 
   const availableCapacity = pool
     ? pool.total_liquidity - pool.locked_collateral
@@ -109,6 +159,16 @@ export function PolicyCreator({
     }
     if (!CONTRACT_ID) {
       setErrorMsg("Contract ID is not configured.");
+      return;
+    }
+    if (!coordsValid) {
+      setErrorMsg("Coordinates must be within lat [-90, 90] and lon [-180, 180].");
+      return;
+    }
+    if (!thresholdValid) {
+      setErrorMsg(
+        `${triggerType} threshold must be between ${bounds.min} and ${bounds.max} ${bounds.unit}.`
+      );
       return;
     }
     if (coverageStroops <= BigInt(0)) {
@@ -208,9 +268,11 @@ export function PolicyCreator({
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-400">Latitude</label>
+                <label className="text-[11px] text-slate-400">Latitude (-90..90)</label>
                 <input
                   type="number"
+                  min="-90"
+                  max="90"
                   step="0.01"
                   value={lat}
                   onChange={(e) => setLat(Number(e.target.value))}
@@ -218,9 +280,11 @@ export function PolicyCreator({
                 />
               </div>
               <div>
-                <label className="text-[11px] text-slate-400">Longitude</label>
+                <label className="text-[11px] text-slate-400">Longitude (-180..180)</label>
                 <input
                   type="number"
+                  min="-180"
+                  max="180"
                   step="0.01"
                   value={lon}
                   onChange={(e) => setLon(Number(e.target.value))}
@@ -228,6 +292,11 @@ export function PolicyCreator({
                 />
               </div>
             </div>
+          )}
+          {customMode && !coordsValid && (
+            <p className="mt-2 text-xs text-rose-400">
+              Coordinates must be within latitude -90..90 and longitude -180..180.
+            </p>
           )}
           {!customMode && activePreset && (
             <p className="mt-2 text-xs text-slate-400">{activePreset.climateNote}</p>
@@ -293,22 +362,30 @@ export function PolicyCreator({
         <div className="grid gap-4 sm:grid-cols-3">
           <div>
             <label className="text-xs font-medium text-slate-300">
-              Threshold ({triggerType === "Heatwave" ? "°C" : "mm"})
+              Threshold ({bounds.unit})
             </label>
             <input
               type="number"
+              min={bounds.min}
+              max={bounds.max}
               step="0.5"
               value={threshold}
               onChange={(e) => setThreshold(Number(e.target.value))}
               className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
             />
-            <p className="mt-1 text-[11px] text-slate-400">
-              {triggerType === "Drought"
-                ? `Pays out if < ${threshold} mm`
-                : triggerType === "Flood"
-                ? `Pays out if > ${threshold} mm`
-                : `Pays out if > ${threshold} °C`}
-            </p>
+            {!thresholdValid ? (
+              <p className="mt-1 text-[11px] text-rose-400">
+                Allowed range: {bounds.min}–{bounds.max} {bounds.unit}
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-400">
+                {triggerType === "Drought"
+                  ? `Pays out if < ${threshold} mm`
+                  : triggerType === "Flood"
+                  ? `Pays out if > ${threshold} mm`
+                  : `Pays out if > ${threshold} °C`}
+              </p>
+            )}
           </div>
 
           <div>
@@ -411,7 +488,9 @@ export function PolicyCreator({
               </span>
             </div>
             <div className="flex justify-between text-slate-400">
-              <span>On-Chain Premium</span>
+              <span>
+                {onChainPremium !== null ? "Verified On-Chain Premium" : "Estimated Premium"}
+              </span>
               <span className="font-semibold text-emerald-400">
                 {formatStroops(premiumStroops)} {TOKEN_SYMBOL}
               </span>
@@ -451,7 +530,7 @@ export function PolicyCreator({
           <button
             type="button"
             onClick={handlePurchase}
-            disabled={submitting || exceedsCapacity}
+            disabled={submitting || exceedsCapacity || !coordsValid || !thresholdValid}
             className="mt-4 w-full rounded-xl bg-emerald-500 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {submitting

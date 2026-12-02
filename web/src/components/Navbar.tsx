@@ -1,7 +1,12 @@
 "use client";
 
 import { ShieldCheck, Wallet, ExternalLink, Droplets } from "lucide-react";
-import { TOKEN_SYMBOL, CONTRACT_ID, getExplorerContractUrl } from "@/lib/stellar";
+import {
+  TOKEN_SYMBOL,
+  CONTRACT_ID,
+  EXPECTED_NETWORK,
+  getExplorerContractUrl,
+} from "@/lib/stellar";
 import { formatStroops } from "@/lib/regions";
 
 interface NavbarProps {
@@ -36,7 +41,7 @@ export function Navbar({
                 Ijele Shield
               </span>
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/30">
-                Testnet
+                {EXPECTED_NETWORK === "PUBLIC" ? "Mainnet" : "Testnet"}
               </span>
             </div>
             <p className="text-xs text-slate-400">
@@ -58,7 +63,7 @@ export function Navbar({
             </a>
           )}
 
-          {address && (
+          {address && EXPECTED_NETWORK === "TESTNET" && (
             <a
               href={`https://friendbot.stellar.org/?addr=${address}`}
               target="_blank"

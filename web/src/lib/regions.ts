@@ -91,35 +91,69 @@ export const DURATION_OPTIONS = [
   { label: "30 Days", seconds: 2_592_000 },
 ];
 
+export const THRESHOLD_BOUNDS: Record<
+  TriggerTypeKey,
+  { min: number; max: number; unit: string }
+> = {
+  Drought: { min: 1, max: 50, unit: "mm" },
+  Flood: { min: 20, max: 500, unit: "mm" },
+  Heatwave: { min: 25, max: 55, unit: "°C" },
+};
+
 /**
- * Mirrors the on-chain Soroban `quote_premium` formula (in stroops).
+ * Mirrors the on-chain Soroban risk-weighted `quote_premium` formula (in stroops).
  */
 export function estimatePremiumStroops(
   trigger: TriggerTypeKey,
+  thresholdHuman: number,
   coverageStroops: bigint,
   durationSecs: number
 ): bigint {
   if (coverageStroops <= BigInt(0)) return BigInt(0);
+  const thresholdScaled = Math.round(thresholdHuman * 100);
   const baseBps =
     trigger === "Drought" ? BigInt(800) : trigger === "Flood" ? BigInt(600) : BigInt(700);
   const weeks = BigInt(Math.floor(durationSecs / 604_800));
   const durationBps = weeks * BigInt(50) > BigInt(400) ? BigInt(400) : weeks * BigInt(50);
-  const totalBps = baseBps + durationBps;
+
+  let riskNum = 0;
+  if (trigger === "Drought") {
+    riskNum = Math.min(500, Math.max(0, Math.floor(((thresholdScaled - 100) * 500) / 4_900)));
+  } else if (trigger === "Flood" && thresholdScaled < 15_000) {
+    riskNum = Math.min(500, Math.max(0, Math.floor(((15_000 - thresholdScaled) * 500) / 13_000)));
+  } else if (trigger === "Heatwave" && thresholdScaled < 4_500) {
+    riskNum = Math.min(500, Math.max(0, Math.floor(((4_500 - thresholdScaled) * 500) / 2_000)));
+  }
+
+  const totalBps = baseBps + durationBps + BigInt(riskNum);
   const raw = (coverageStroops * totalBps) / BigInt(10_000);
   return raw > BigInt(1) ? raw : BigInt(1);
 }
 
 export function formatStroops(stroops: bigint | number | string, decimals = 2): string {
   const val = typeof stroops === "bigint" ? stroops : BigInt(stroops);
-  const whole = val / BigInt(10_000_000);
-  const frac = val % BigInt(10_000_000);
+  const sign = val < BigInt(0) ? "-" : "";
+  const abs = val < BigInt(0) ? -val : val;
+  const whole = abs / BigInt(10_000_000);
+  const frac = abs % BigInt(10_000_000);
   const fracStr = frac.toString().padStart(7, "0").slice(0, decimals);
   const wholeNum = Number(whole).toLocaleString("en-US");
-  return decimals > 0 ? `${wholeNum}.${fracStr}` : wholeNum;
+  return decimals > 0 ? `${sign}${wholeNum}.${fracStr}` : `${sign}${wholeNum}`;
+}
+
+export function stroopsToDecimalString(stroops: bigint): string {
+  const sign = stroops < BigInt(0) ? "-" : "";
+  const abs = stroops < BigInt(0) ? -stroops : stroops;
+  const whole = abs / BigInt(10_000_000);
+  const frac = (abs % BigInt(10_000_000)).toString().padStart(7, "0").replace(/0+$/, "");
+  return frac ? `${sign}${whole.toString()}.${frac}` : `${sign}${whole.toString()}`;
 }
 
 export function parseXlmToStroops(xlm: string): bigint {
-  const num = Number(xlm);
-  if (!Number.isFinite(num) || num <= 0) return BigInt(0);
-  return BigInt(Math.round(num * 10_000_000));
+  const trimmed = xlm.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return BigInt(0);
+  const [wholePart, fracPart = ""] = trimmed.split(".");
+  const paddedFrac = (fracPart + "0000000").slice(0, 7);
+  const stroops = BigInt(wholePart) * BigInt(10_000_000) + BigInt(paddedFrac);
+  return stroops > BigInt(0) ? stroops : BigInt(0);
 }

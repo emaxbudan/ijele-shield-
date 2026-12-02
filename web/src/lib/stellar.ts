@@ -15,12 +15,12 @@ import {
   signTransaction,
 } from "@stellar/freighter-api";
 
+export const EXPECTED_NETWORK: "PUBLIC" | "TESTNET" =
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK === "PUBLIC" ? "PUBLIC" : "TESTNET";
 export const RPC_URL =
   process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
 export const NETWORK_PASSPHRASE =
-  process.env.NEXT_PUBLIC_STELLAR_NETWORK === "PUBLIC"
-    ? Networks.PUBLIC
-    : Networks.TESTNET;
+  EXPECTED_NETWORK === "PUBLIC" ? Networks.PUBLIC : Networks.TESTNET;
 export const CONTRACT_ID = process.env.NEXT_PUBLIC_CONTRACT_ID || "";
 export const TOKEN_ID = process.env.NEXT_PUBLIC_TOKEN_ID || "";
 export const TOKEN_SYMBOL = process.env.NEXT_PUBLIC_TOKEN_SYMBOL || "XLM";
@@ -70,15 +70,26 @@ export async function connectFreighter(): Promise<{
   };
 }
 
-export async function checkFreighterAddress(): Promise<string | null> {
+export async function checkFreighterSession(): Promise<{
+  address: string | null;
+  network: string | null;
+}> {
   try {
     const conn = await isConnected();
-    if (!conn.isConnected) return null;
-    const addrRes = await getAddress();
-    return addrRes.address || null;
+    if (!conn.isConnected) return { address: null, network: null };
+    const [addrRes, netRes] = await Promise.all([getAddress(), getNetworkDetails()]);
+    return {
+      address: addrRes.address || null,
+      network: netRes.network || null,
+    };
   } catch {
-    return null;
+    return { address: null, network: null };
   }
+}
+
+export async function checkFreighterAddress(): Promise<string | null> {
+  const session = await checkFreighterSession();
+  return session.address;
 }
 
 /**
@@ -131,7 +142,16 @@ export async function executeContractWrite(
   }
 
   const server = getRpcServer();
-  const account = await server.getAccount(sourceAddress);
+  let account: Account;
+  try {
+    account = await server.getAccount(sourceAddress);
+  } catch {
+    throw new Error(
+      EXPECTED_NETWORK === "TESTNET"
+        ? "Account not funded on Stellar Testnet. Click Friendbot in the top bar to fund it."
+        : "Account not found on Stellar Mainnet."
+    );
+  }
   const contract = new Contract(contractId);
 
   const tx = new TransactionBuilder(account, {

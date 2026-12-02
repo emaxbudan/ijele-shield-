@@ -9,12 +9,16 @@ import { LiquidityPool } from "@/components/LiquidityPool";
 import { PolicyList } from "@/components/PolicyList";
 import {
   CONTRACT_ID,
-  checkFreighterAddress,
+  EXPECTED_NETWORK,
+  checkFreighterSession,
   connectFreighter,
 } from "@/lib/stellar";
 import {
+  ContractConfig,
   OnChainPolicy,
   PoolState,
+  fetchActivePolicies,
+  fetchContractConfig,
   fetchLpShares,
   fetchPoolState,
   fetchTokenBalance,
@@ -26,21 +30,32 @@ type Tab = "buy" | "pool" | "policies";
 export default function HomePage() {
   const [tab, setTab] = useState<Tab>("buy");
   const [address, setAddress] = useState<string | null>(null);
+  const [walletNetwork, setWalletNetwork] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
+  const [chainError, setChainError] = useState<string | null>(null);
 
   const [pool, setPool] = useState<PoolState | null>(null);
+  const [contractConfig, setContractConfig] = useState<ContractConfig | null>(null);
   const [userShares, setUserShares] = useState<bigint>(BigInt(0));
   const [balanceStroops, setBalanceStroops] = useState<bigint | null>(null);
   const [policies, setPolicies] = useState<OnChainPolicy[]>([]);
+  const [activePolicies, setActivePolicies] = useState<OnChainPolicy[]>([]);
   const [loadingData, setLoadingData] = useState(false);
 
   const refreshChainData = useCallback(async (activeAddress: string | null) => {
     if (!CONTRACT_ID) return;
     setLoadingData(true);
+    setChainError(null);
     try {
-      const poolData = await fetchPoolState();
+      const [poolData, configData, activeList] = await Promise.all([
+        fetchPoolState(),
+        fetchContractConfig(),
+        fetchActivePolicies(1, 20),
+      ]);
       setPool(poolData);
+      setContractConfig(configData);
+      setActivePolicies(activeList);
 
       if (activeAddress) {
         const [shares, bal, userPols] = await Promise.all([
@@ -56,26 +71,43 @@ export default function HomePage() {
         setBalanceStroops(null);
         setPolicies([]);
       }
-    } catch {
-      // Keep previous state on transient RPC error
+    } catch (err) {
+      setChainError(
+        err instanceof Error ? err.message : "Failed to sync data from Soroban RPC."
+      );
     } finally {
       setLoadingData(false);
     }
   }, []);
 
   useEffect(() => {
-    checkFreighterAddress().then((addr) => {
+    checkFreighterSession().then(({ address: addr, network }) => {
       if (addr) setAddress(addr);
+      setWalletNetwork(network);
       refreshChainData(addr);
     });
   }, [refreshChainData]);
+
+  useEffect(() => {
+    const onFocus = async () => {
+      const { address: addr, network } = await checkFreighterSession();
+      setWalletNetwork(network);
+      if (addr !== address) {
+        setAddress(addr);
+        refreshChainData(addr);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [address, refreshChainData]);
 
   const handleConnect = async () => {
     setConnecting(true);
     setWalletError(null);
     try {
-      const { address: addr } = await connectFreighter();
+      const { address: addr, network } = await connectFreighter();
       setAddress(addr);
+      setWalletNetwork(network || null);
       await refreshChainData(addr);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Failed to connect Freighter.");
@@ -86,10 +118,20 @@ export default function HomePage() {
 
   const handleDisconnect = () => {
     setAddress(null);
+    setWalletNetwork(null);
     setUserShares(BigInt(0));
     setBalanceStroops(null);
     setPolicies([]);
   };
+
+  const networkMismatch =
+    address !== null &&
+    walletNetwork !== null &&
+    walletNetwork.toUpperCase() !== EXPECTED_NETWORK;
+  const isOracle =
+    address !== null &&
+    contractConfig !== null &&
+    contractConfig.oracle === address;
 
   const tabs: { id: Tab; label: string; icon: typeof ShieldPlus }[] = [
     { id: "buy", label: "Buy Cover", icon: ShieldPlus },
@@ -111,6 +153,34 @@ export default function HomePage() {
         {walletError && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
             {walletError}
+          </div>
+        )}
+
+        {networkMismatch && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            Freighter is connected to <strong>{walletNetwork}</strong>, but this app is
+            configured for <strong>{EXPECTED_NETWORK}</strong>. Switch networks in
+            Freighter to sign transactions.
+          </div>
+        )}
+
+        {contractConfig?.paused && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            Protocol deposits and new policy purchases are currently paused by the admin.
+            Withdrawals and policy settlements remain active.
+          </div>
+        )}
+
+        {chainError && (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+            <span>Soroban RPC Error: {chainError}</span>
+            <button
+              type="button"
+              onClick={() => refreshChainData(address)}
+              className="rounded-lg border border-rose-500/40 px-2.5 py-1 font-semibold hover:bg-rose-500/20"
+            >
+              Retry
+            </button>
           </div>
         )}
 
@@ -176,6 +246,8 @@ export default function HomePage() {
           <PolicyList
             address={address}
             policies={policies}
+            activePolicies={activePolicies}
+            isOracle={isOracle}
             loading={loadingData}
             onRefresh={() => refreshChainData(address)}
           />

@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { PiggyBank, ArrowDownToLine, ArrowUpFromLine, CheckCircle2, ExternalLink } from "lucide-react";
 import { PoolState, depositLiquidity, withdrawLiquidity } from "@/lib/contract";
-import { formatStroops, parseXlmToStroops } from "@/lib/regions";
+import { formatStroops, parseXlmToStroops, stroopsToDecimalString } from "@/lib/regions";
 import { CONTRACT_ID, TOKEN_SYMBOL, getExplorerTxUrl } from "@/lib/stellar";
 
 interface LiquidityPoolProps {
@@ -115,8 +115,9 @@ export function LiquidityPool({
             {sharePrice.toFixed(4)} {TOKEN_SYMBOL}
           </div>
           <p className="mt-1.5 text-[11px] text-slate-400">
-            Accrues value from {formatStroops(pool?.total_premiums ?? BigInt(0))}{" "}
-            {TOKEN_SYMBOL} in collected premiums
+            Accrues from {formatStroops(pool?.total_premiums ?? BigInt(0))}{" "}
+            {TOKEN_SYMBOL} total premiums ({formatStroops(pool?.pending_premiums ?? BigInt(0))}{" "}
+            pending resolution)
           </p>
         </div>
 
@@ -199,9 +200,7 @@ export function LiquidityPool({
               {userShares > BigInt(0) && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setWithdrawShares((Number(userShares) / 10_000_000).toString())
-                  }
+                  onClick={() => setWithdrawShares(stroopsToDecimalString(userShares))}
                   className="text-xs text-sky-400 hover:underline"
                 >
                   Max
@@ -210,7 +209,8 @@ export function LiquidityPool({
             </div>
             <input
               type="number"
-              min="1"
+              min="0.0000001"
+              step="any"
               value={withdrawShares}
               onChange={(e) => setWithdrawShares(e.target.value)}
               className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
