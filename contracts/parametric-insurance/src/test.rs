@@ -74,19 +74,20 @@ fn test_lp_deposit_withdraw_and_collateral_guard() {
     assert_eq!(policy_id, 1);
 
     let pool = client.get_pool_state();
-    assert_eq!(pool.total_liquidity, 10_520);
+    assert_eq!(pool.total_liquidity, 10_000);
+    assert_eq!(pool.pending_premiums, 827);
     assert_eq!(pool.locked_collateral, 8_000);
     assert_eq!(pool.active_policies, 1);
 
-    // Attempting to withdraw all 10_000 shares (~10_520) exceeds unlocked liquidity (2_520)
+    // Attempting to withdraw all 10_000 shares exceeds unlocked liquidity (2_000)
     let bad_withdraw = client.try_withdraw_liquidity(&lp1, &10_000);
     assert_eq!(bad_withdraw, Err(Ok(Error::InsufficientUnlockedLiquidity)));
 
-    // Withdrawing 2_000 shares (~2_104) succeeds
+    // Withdrawing 2_000 shares (2_000) succeeds while pending_premiums remains isolated
     let withdrawn = client.withdraw_liquidity(&lp1, &2_000);
-    assert_eq!(withdrawn, 2_104);
+    assert_eq!(withdrawn, 2_000);
     assert_eq!(client.get_lp_shares(&lp1), 8_000);
-    assert_eq!(token_client.balance(&lp1), 2_104);
+    assert_eq!(token_client.balance(&lp1), 2_000);
 }
 
 #[test]
@@ -103,22 +104,36 @@ fn test_proportional_second_lp_after_premium_accrual() {
 
     client.deposit_liquidity(&lp1, &10_000);
 
-    // Farmer pays 650 bps on 10_000? No, 8_000 coverage -> 520 premium.
-    // Wait: let's use 10_000 coverage for 604_800 secs?
-    // 10_000 * 650 / 10_000 = 650 premium. Pool liquidity becomes 10_650 for 10_000 shares.
-    client.purchase_policy(
+    env.ledger().with_mut(|li| {
+        li.timestamp = 100_000;
+    });
+
+    // Threshold 15_000 has 0 risk surcharge -> 650 bps -> 650 premium
+    let policy_id = client.purchase_policy(
         &farmer,
         &Symbol::new(&env, "KANO"),
         &120022,
         &85920,
         &TriggerType::Flood,
-        &4500,
+        &15_000,
         &10_000,
         &604_800,
     );
 
-    // Second LP deposits 10_650 -> should mint 10_000 shares (1:1.065 ratio)
-    // Using 5_325 -> 5_000 shares
+    // Pending premium is isolated until resolution
+    assert_eq!(client.get_pool_state().total_liquidity, 10_000);
+    assert_eq!(client.get_pool_state().pending_premiums, 650);
+
+    // Expire unclaimed so 650 premium accrues into total_liquidity (10_650 for 10_000 shares)
+    env.ledger().with_mut(|li| {
+        li.timestamp = 100_000 + 604_800;
+    });
+    assert_eq!(
+        client.resolve_policy(&policy_id, &3_000),
+        PolicyStatus::ExpiredNoClaim
+    );
+
+    // Second LP deposits 5_325 -> should mint 5_000 shares (1:1.065 ratio)
     let shares2 = client.deposit_liquidity(&lp2, &5_325);
     assert_eq!(shares2, 5_000);
     assert_eq!(client.get_pool_state().total_shares, 15_000);
@@ -273,12 +288,13 @@ fn test_expired_no_claim_releases_collateral_to_lps() {
 
     let pool = client.get_pool_state();
     assert_eq!(pool.locked_collateral, 0);
-    assert_eq!(pool.total_liquidity, 10_650);
+    assert_eq!(pool.pending_premiums, 0);
+    assert_eq!(pool.total_liquidity, 10_919);
 
-    // LP withdraws all shares and earns the 650 premium
+    // LP withdraws all shares and earns the 919 premium
     let withdrawn = client.withdraw_liquidity(&lp, &10_000);
-    assert_eq!(withdrawn, 10_650);
-    assert_eq!(token_client.balance(&lp), 10_650);
+    assert_eq!(withdrawn, 10_919);
+    assert_eq!(token_client.balance(&lp), 10_919);
 }
 
 #[test]
@@ -324,4 +340,142 @@ fn test_unauthorized_oracle_and_admin_rejected() {
     let user_policies = client.get_user_policies(&farmer);
     assert_eq!(user_policies.len(), 1);
     assert_eq!(user_policies.get(0), Some(pid));
+}
+
+#[test]
+fn test_invalid_coordinates_and_thresholds_rejected() {
+    let env = Env::default();
+    let (client, _, _, _, token_admin) = setup_test(&env);
+
+    let lp = Address::generate(&env);
+    let farmer = Address::generate(&env);
+    token_admin.mint(&lp, &20_000);
+    token_admin.mint(&farmer, &5_000);
+    client.deposit_liquidity(&lp, &20_000);
+
+    // Invalid latitude > 90 deg
+    let bad_lat = client.try_purchase_policy(
+        &farmer,
+        &Symbol::new(&env, "LAGOS"),
+        &900_001,
+        &33792,
+        &TriggerType::Flood,
+        &5_000,
+        &1_000,
+        &604_800,
+    );
+    assert_eq!(bad_lat, Err(Ok(Error::InvalidCoordinates)));
+
+    // Invalid Heatwave threshold (-100 C)
+    let bad_thresh = client.try_purchase_policy(
+        &farmer,
+        &Symbol::new(&env, "LAGOS"),
+        &65244,
+        &33792,
+        &TriggerType::Heatwave,
+        &-10_000,
+        &1_000,
+        &604_800,
+    );
+    assert_eq!(bad_thresh, Err(Ok(Error::InvalidThreshold)));
+}
+
+#[test]
+fn test_pause_lead_time_and_admin_controls() {
+    let env = Env::default();
+    let (client, _, _, _, token_admin) = setup_test(&env);
+
+    let lp = Address::generate(&env);
+    let farmer = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    token_admin.mint(&lp, &20_000);
+    token_admin.mint(&farmer, &5_000);
+
+    client.set_paused(&true);
+    assert_eq!(
+        client.try_deposit_liquidity(&lp, &10_000),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    client.set_paused(&false);
+    client.deposit_liquidity(&lp, &10_000);
+    client.set_lead_time(&3_600);
+
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_000_000;
+    });
+
+    let pid = client.purchase_policy(
+        &farmer,
+        &Symbol::new(&env, "LAGOS"),
+        &65244,
+        &33792,
+        &TriggerType::Flood,
+        &5_000,
+        &2_000,
+        &604_800,
+    );
+
+    // Cannot resolve before start_ts (1_000_000 + 3_600)
+    assert_eq!(
+        client.try_resolve_policy(&pid, &8_000),
+        Err(Ok(Error::PolicyNotStarted))
+    );
+
+    // Pause blocks new purchases but still allows withdrawals & resolution
+    client.set_paused(&true);
+    assert_eq!(
+        client.try_purchase_policy(
+            &farmer,
+            &Symbol::new(&env, "LAGOS"),
+            &65244,
+            &33792,
+            &TriggerType::Flood,
+            &5_000,
+            &1_000,
+            &604_800,
+        ),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_003_600;
+    });
+    assert_eq!(client.resolve_policy(&pid, &8_000), PolicyStatus::PaidOut);
+
+    client.set_admin(&new_admin);
+    assert_eq!(client.get_config().admin, new_admin);
+}
+
+#[test]
+fn test_get_active_policies_pagination() {
+    let env = Env::default();
+    let (client, _, _, _, token_admin) = setup_test(&env);
+
+    let lp = Address::generate(&env);
+    let farmer = Address::generate(&env);
+    token_admin.mint(&lp, &50_000);
+    token_admin.mint(&farmer, &10_000);
+    client.deposit_liquidity(&lp, &50_000);
+
+    for _ in 0..3 {
+        client.purchase_policy(
+            &farmer,
+            &Symbol::new(&env, "NAIROBI"),
+            &-12921,
+            &368219,
+            &TriggerType::Heatwave,
+            &3_800,
+            &2_000,
+            &604_800,
+        );
+    }
+
+    // Resolve policy #2
+    assert_eq!(client.resolve_policy(&2, &4_000), PolicyStatus::PaidOut);
+
+    let active = client.get_active_policies(&1, &10);
+    assert_eq!(active.len(), 2);
+    assert_eq!(active.get(0).unwrap().id, 1);
+    assert_eq!(active.get(1).unwrap().id, 3);
 }

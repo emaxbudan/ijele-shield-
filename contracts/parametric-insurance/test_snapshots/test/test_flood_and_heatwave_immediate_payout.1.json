@@ -168,7 +168,7 @@
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
                     },
                     {
-                      "i128": "375"
+                      "i128": "462"
                     }
                   ]
                 }
@@ -405,7 +405,7 @@
                       "symbol": "premium"
                     },
                     "val": {
-                      "i128": "375"
+                      "i128": "462"
                     }
                   },
                   {
@@ -530,10 +530,26 @@
                           },
                           {
                             "key": {
+                              "symbol": "lead_time_secs"
+                            },
+                            "val": {
+                              "u64": "0"
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "oracle"
                             },
                             "val": {
                               "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "paused"
+                            },
+                            "val": {
+                              "bool": false
                             }
                           },
                           {
@@ -575,10 +591,18 @@
                           },
                           {
                             "key": {
+                              "symbol": "pending_premiums"
+                            },
+                            "val": {
+                              "i128": "0"
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "total_liquidity"
                             },
                             "val": {
-                              "i128": "15375"
+                              "i128": "15462"
                             }
                           },
                           {
@@ -602,7 +626,7 @@
                               "symbol": "total_premiums"
                             },
                             "val": {
-                              "i128": "375"
+                              "i128": "462"
                             }
                           },
                           {
@@ -710,7 +734,7 @@
                       "symbol": "amount"
                     },
                     "val": {
-                      "i128": "15375"
+                      "i128": "15462"
                     }
                   },
                   {
@@ -814,7 +838,7 @@
                       "symbol": "amount"
                     },
                     "val": {
-                      "i128": "9625"
+                      "i128": "9538"
                     }
                   },
                   {

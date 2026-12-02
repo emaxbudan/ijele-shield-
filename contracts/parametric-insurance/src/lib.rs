@@ -4,7 +4,9 @@ mod types;
 
 pub use types::{ContractConfig, DataKey, Error, Policy, PolicyStatus, PoolState, TriggerType};
 
-use soroban_sdk::{contract, contractimpl, symbol_short, token, Address, Env, Symbol, Vec};
+use soroban_sdk::{
+    contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
+};
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280; // ~1 day
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400; // ~30 days
@@ -13,7 +15,9 @@ const PERSISTENT_BUMP_AMOUNT: u32 = 518_400;
 
 const MIN_DURATION_SECS: u64 = 60;
 const MAX_DURATION_SECS: u64 = 7_776_000; // 90 days
+const MAX_LEAD_TIME_SECS: u64 = 604_800; // 7 days
 const SECS_PER_WEEK: u64 = 604_800;
+const MAX_ACTIVE_PAGE_LIMIT: u32 = 50;
 
 #[contract]
 pub struct ParametricInsuranceContract;
@@ -35,6 +39,8 @@ impl ParametricInsuranceContract {
             admin,
             oracle,
             token,
+            paused: false,
+            lead_time_secs: 0,
         };
         let pool = PoolState {
             total_liquidity: 0,
@@ -44,6 +50,7 @@ impl ParametricInsuranceContract {
             total_policies: 0,
             total_payouts: 0,
             total_premiums: 0,
+            pending_premiums: 0,
         };
 
         env.storage().instance().set(&DataKey::Config, &config);
@@ -68,6 +75,66 @@ impl ParametricInsuranceContract {
         Ok(())
     }
 
+    /// Transfer contract admin role to a new address (admin only).
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let mut config = Self::load_config(&env)?;
+        config.admin.require_auth();
+
+        config.admin = new_admin.clone();
+        env.storage().instance().set(&DataKey::Config, &config);
+        Self::bump_instance(&env);
+
+        env.events()
+            .publish((symbol_short!("admin"), symbol_short!("updated")), new_admin);
+
+        Ok(())
+    }
+
+    /// Pause or unpause new deposits and policy purchases (admin only).
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let mut config = Self::load_config(&env)?;
+        config.admin.require_auth();
+
+        config.paused = paused;
+        env.storage().instance().set(&DataKey::Config, &config);
+        Self::bump_instance(&env);
+
+        env.events()
+            .publish((symbol_short!("admin"), symbol_short!("paused")), paused);
+
+        Ok(())
+    }
+
+    /// Set the lead time between policy purchase and observation window start (admin only).
+    pub fn set_lead_time(env: Env, lead_time_secs: u64) -> Result<(), Error> {
+        let mut config = Self::load_config(&env)?;
+        config.admin.require_auth();
+
+        if lead_time_secs > MAX_LEAD_TIME_SECS {
+            return Err(Error::InvalidDuration);
+        }
+
+        config.lead_time_secs = lead_time_secs;
+        env.storage().instance().set(&DataKey::Config, &config);
+        Self::bump_instance(&env);
+
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("leadtime")),
+            lead_time_secs,
+        );
+
+        Ok(())
+    }
+
+    /// Upgrade the contract WASM code (admin only).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        let config = Self::load_config(&env)?;
+        config.admin.require_auth();
+
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        Ok(())
+    }
+
     /// Deposit underwriting liquidity into the pool and receive LP shares.
     pub fn deposit_liquidity(env: Env, provider: Address, amount: i128) -> Result<i128, Error> {
         provider.require_auth();
@@ -76,6 +143,9 @@ impl ParametricInsuranceContract {
         }
 
         let config = Self::load_config(&env)?;
+        if config.paused {
+            return Err(Error::ContractPaused);
+        }
         let mut pool = Self::load_pool(&env)?;
 
         let shares = if pool.total_shares == 0 || pool.total_liquidity == 0 {
@@ -84,7 +154,7 @@ impl ParametricInsuranceContract {
             amount
                 .checked_mul(pool.total_shares)
                 .and_then(|v| v.checked_div(pool.total_liquidity))
-                .ok_or(Error::InvalidAmount)?
+                .ok_or(Error::ArithmeticOverflow)?
         };
 
         if shares <= 0 {
@@ -95,11 +165,19 @@ impl ParametricInsuranceContract {
         token_client.transfer(&provider, &env.current_contract_address(), &amount);
 
         let prev_shares = Self::get_lp_shares(env.clone(), provider.clone());
-        let new_shares = prev_shares + shares;
+        let new_shares = prev_shares
+            .checked_add(shares)
+            .ok_or(Error::ArithmeticOverflow)?;
         Self::save_lp_shares(&env, &provider, new_shares);
 
-        pool.total_liquidity += amount;
-        pool.total_shares += shares;
+        pool.total_liquidity = pool
+            .total_liquidity
+            .checked_add(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.total_shares = pool
+            .total_shares
+            .checked_add(shares)
+            .ok_or(Error::ArithmeticOverflow)?;
         Self::save_pool(&env, &pool);
 
         env.events().publish(
@@ -128,20 +206,32 @@ impl ParametricInsuranceContract {
         let amount = shares
             .checked_mul(pool.total_liquidity)
             .and_then(|v| v.checked_div(pool.total_shares))
-            .ok_or(Error::InvalidAmount)?;
+            .ok_or(Error::ArithmeticOverflow)?;
 
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
 
-        let unlocked = pool.total_liquidity - pool.locked_collateral;
+        let unlocked = pool
+            .total_liquidity
+            .checked_sub(pool.locked_collateral)
+            .ok_or(Error::ArithmeticOverflow)?;
         if amount > unlocked {
             return Err(Error::InsufficientUnlockedLiquidity);
         }
 
-        Self::save_lp_shares(&env, &provider, provider_shares - shares);
-        pool.total_liquidity -= amount;
-        pool.total_shares -= shares;
+        let remaining_shares = provider_shares
+            .checked_sub(shares)
+            .ok_or(Error::ArithmeticOverflow)?;
+        Self::save_lp_shares(&env, &provider, remaining_shares);
+        pool.total_liquidity = pool
+            .total_liquidity
+            .checked_sub(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.total_shares = pool
+            .total_shares
+            .checked_sub(shares)
+            .ok_or(Error::ArithmeticOverflow)?;
         Self::save_pool(&env, &pool);
 
         let token_client = token::Client::new(&env, &config.token);
@@ -155,10 +245,11 @@ impl ParametricInsuranceContract {
         Ok(amount)
     }
 
-    /// Calculate the deterministic premium for a given trigger, coverage amount, and duration.
+    /// Calculate the deterministic risk-weighted premium for a given trigger, threshold, coverage amount, and duration.
     pub fn quote_premium(
         _env: Env,
         trigger_type: TriggerType,
+        threshold: i64,
         coverage_amount: i128,
         duration_secs: u64,
     ) -> Result<i128, Error> {
@@ -168,6 +259,7 @@ impl ParametricInsuranceContract {
         if !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration_secs) {
             return Err(Error::InvalidDuration);
         }
+        Self::validate_threshold(trigger_type, threshold)?;
 
         let base_bps: i128 = match trigger_type {
             TriggerType::Drought => 800,
@@ -177,12 +269,31 @@ impl ParametricInsuranceContract {
 
         let weeks = (duration_secs / SECS_PER_WEEK) as i128;
         let duration_bps = (weeks * 50).min(400);
-        let total_bps = base_bps + duration_bps;
+
+        let risk_bps: i128 = match trigger_type {
+            TriggerType::Drought => (((threshold - 100) * 500) / 4_900).clamp(0, 500) as i128,
+            TriggerType::Flood => {
+                if threshold < 15_000 {
+                    (((15_000 - threshold) * 500) / 13_000).clamp(0, 500) as i128
+                } else {
+                    0
+                }
+            }
+            TriggerType::Heatwave => {
+                if threshold < 4_500 {
+                    (((4_500 - threshold) * 500) / 2_000).clamp(0, 500) as i128
+                } else {
+                    0
+                }
+            }
+        };
+
+        let total_bps = base_bps + duration_bps + risk_bps;
 
         let raw = coverage_amount
             .checked_mul(total_bps)
             .and_then(|v| v.checked_div(10_000))
-            .ok_or(Error::InvalidAmount)?;
+            .ok_or(Error::ArithmeticOverflow)?;
 
         Ok(raw.max(1))
     }
@@ -202,12 +313,30 @@ impl ParametricInsuranceContract {
     ) -> Result<u64, Error> {
         holder.require_auth();
 
+        if !(-900_000..=900_000).contains(&latitude_e4)
+            || !(-1_800_000..=1_800_000).contains(&longitude_e4)
+        {
+            return Err(Error::InvalidCoordinates);
+        }
+
         let config = Self::load_config(&env)?;
+        if config.paused {
+            return Err(Error::ContractPaused);
+        }
         let mut pool = Self::load_pool(&env)?;
 
-        let premium = Self::quote_premium(env.clone(), trigger_type, coverage_amount, duration_secs)?;
+        let premium = Self::quote_premium(
+            env.clone(),
+            trigger_type,
+            threshold,
+            coverage_amount,
+            duration_secs,
+        )?;
 
-        let available = pool.total_liquidity - pool.locked_collateral;
+        let available = pool
+            .total_liquidity
+            .checked_sub(pool.locked_collateral)
+            .ok_or(Error::ArithmeticOverflow)?;
         if coverage_amount > available {
             return Err(Error::InsufficientUnlockedLiquidity);
         }
@@ -215,16 +344,37 @@ impl ParametricInsuranceContract {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&holder, &env.current_contract_address(), &premium);
 
-        pool.total_policies += 1;
+        pool.total_policies = pool
+            .total_policies
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow)?;
         let policy_id = pool.total_policies;
-        pool.total_liquidity += premium;
-        pool.total_premiums += premium;
-        pool.locked_collateral += coverage_amount;
-        pool.active_policies += 1;
+        pool.pending_premiums = pool
+            .pending_premiums
+            .checked_add(premium)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.total_premiums = pool
+            .total_premiums
+            .checked_add(premium)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.locked_collateral = pool
+            .locked_collateral
+            .checked_add(coverage_amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.active_policies = pool
+            .active_policies
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow)?;
         Self::save_pool(&env, &pool);
 
-        let start_ts = env.ledger().timestamp();
-        let end_ts = start_ts + duration_secs;
+        let start_ts = env
+            .ledger()
+            .timestamp()
+            .checked_add(config.lead_time_secs)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let end_ts = start_ts
+            .checked_add(duration_secs)
+            .ok_or(Error::ArithmeticOverflow)?;
 
         let policy = Policy {
             id: policy_id,
@@ -268,6 +418,10 @@ impl ParametricInsuranceContract {
         }
 
         let now = env.ledger().timestamp();
+        if now < policy.start_ts {
+            return Err(Error::PolicyNotStarted);
+        }
+
         let triggered = match policy.trigger_type {
             TriggerType::Drought => {
                 // Drought can only be evaluated once the full observation window has elapsed.
@@ -286,14 +440,34 @@ impl ParametricInsuranceContract {
         };
 
         let mut pool = Self::load_pool(&env)?;
-        pool.locked_collateral -= policy.payout;
-        pool.active_policies -= 1;
+        pool.locked_collateral = pool
+            .locked_collateral
+            .checked_sub(policy.payout)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.active_policies = pool
+            .active_policies
+            .checked_sub(1)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.pending_premiums = pool
+            .pending_premiums
+            .checked_sub(policy.premium)
+            .ok_or(Error::ArithmeticOverflow)?;
+        pool.total_liquidity = pool
+            .total_liquidity
+            .checked_add(policy.premium)
+            .ok_or(Error::ArithmeticOverflow)?;
         policy.observed_value = Some(observed_value);
 
         if triggered {
             policy.status = PolicyStatus::PaidOut;
-            pool.total_liquidity -= policy.payout;
-            pool.total_payouts += policy.payout;
+            pool.total_liquidity = pool
+                .total_liquidity
+                .checked_sub(policy.payout)
+                .ok_or(Error::ArithmeticOverflow)?;
+            pool.total_payouts = pool
+                .total_payouts
+                .checked_add(policy.payout)
+                .ok_or(Error::ArithmeticOverflow)?;
 
             let token_client = token::Client::new(&env, &config.token);
             token_client.transfer(&env.current_contract_address(), &policy.holder, &policy.payout);
@@ -339,10 +513,55 @@ impl ParametricInsuranceContract {
 
     pub fn get_user_policies(env: Env, holder: Address) -> Vec<u64> {
         let key = DataKey::UserPolicies(holder);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_LIFETIME_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
         env.storage()
             .persistent()
             .get(&key)
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Paginate active policies for off-chain keepers and pool monitors.
+    pub fn get_active_policies(env: Env, start_id: u64, limit: u32) -> Vec<Policy> {
+        let mut results = Vec::new(&env);
+        let Ok(pool) = Self::load_pool(&env) else {
+            return results;
+        };
+
+        let capped = limit.min(MAX_ACTIVE_PAGE_LIMIT);
+        if capped == 0 || pool.total_policies == 0 {
+            return results;
+        }
+
+        let mut id = start_id.max(1);
+        while id <= pool.total_policies && results.len() < capped {
+            if let Ok(policy) = Self::load_policy(&env, id) {
+                if policy.status == PolicyStatus::Active {
+                    results.push_back(policy);
+                }
+            }
+            id += 1;
+        }
+
+        results
+    }
+
+    fn validate_threshold(trigger_type: TriggerType, threshold: i64) -> Result<(), Error> {
+        let valid = match trigger_type {
+            TriggerType::Drought => (100..=5_000).contains(&threshold),
+            TriggerType::Flood => (2_000..=50_000).contains(&threshold),
+            TriggerType::Heatwave => (2_500..=5_500).contains(&threshold),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::InvalidThreshold)
+        }
     }
 
     fn load_config(env: &Env) -> Result<ContractConfig, Error> {

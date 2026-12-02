@@ -14,6 +14,11 @@ pub enum Error {
     PolicyNotFound = 8,
     PolicyNotActive = 9,
     PolicyWindowNotEnded = 10,
+    InvalidCoordinates = 11,
+    InvalidThreshold = 12,
+    ContractPaused = 13,
+    PolicyNotStarted = 14,
+    ArithmeticOverflow = 15,
 }
 
 /// Weather trigger type.
@@ -64,6 +69,7 @@ pub struct PoolState {
     pub total_policies: u64,
     pub total_payouts: i128,
     pub total_premiums: i128,
+    pub pending_premiums: i128,
 }
 
 #[contracttype]
@@ -72,6 +78,8 @@ pub struct ContractConfig {
     pub admin: Address,
     pub oracle: Address,
     pub token: Address,
+    pub paused: bool,
+    pub lead_time_secs: u64,
 }
 
 #[contracttype]

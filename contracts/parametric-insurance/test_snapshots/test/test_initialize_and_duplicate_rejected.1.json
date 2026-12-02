@@ -116,10 +116,26 @@
                           },
                           {
                             "key": {
+                              "symbol": "lead_time_secs"
+                            },
+                            "val": {
+                              "u64": "0"
+                            }
+                          },
+                          {
+                            "key": {
                               "symbol": "oracle"
                             },
                             "val": {
                               "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "paused"
+                            },
+                            "val": {
+                              "bool": false
                             }
                           },
                           {
@@ -154,6 +170,14 @@
                           {
                             "key": {
                               "symbol": "locked_collateral"
+                            },
+                            "val": {
+                              "i128": "0"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "pending_premiums"
                             },
                             "val": {
                               "i128": "0"
