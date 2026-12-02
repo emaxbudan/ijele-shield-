@@ -70,6 +70,7 @@ stellar contract invoke \
   --provider "$ADMIN_ADDR" \
   --amount 20000000000
 
+KEEPER_KEY="$(openssl rand -hex 24 2>/dev/null || echo "ijele-testnet-keeper-key")"
 ENV_FILE="$ROOT_DIR/web/.env.local"
 cat > "$ENV_FILE" <<EOF
 NEXT_PUBLIC_STELLAR_NETWORK=TESTNET
@@ -78,6 +79,8 @@ NEXT_PUBLIC_CONTRACT_ID=$CONTRACT_ID
 NEXT_PUBLIC_TOKEN_ID=$TOKEN_ID
 NEXT_PUBLIC_TOKEN_SYMBOL=XLM
 ORACLE_SECRET_KEY=$ORACLE_SECRET
+ALLOW_DEMO_ORACLE=true
+KEEPER_API_KEY=$KEEPER_KEY
 EOF
 
 echo ""
