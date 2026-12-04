@@ -13,6 +13,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+          targets: wasm32v1-none
 
       - uses: Swatinem/rust-cache@v2
 
@@ -48,6 +52,9 @@ jobs:
 
       - name: Run ESLint
         run: npm run lint
+
+      - name: Generate Next.js types
+        run: npx next typegen
 
       - name: Run TypeScript typecheck
         run: npx tsc --noEmit

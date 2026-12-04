@@ -48,7 +48,7 @@ cargo build --target wasm32v1-none --release
 ```bash
 cd web
 npm run lint
-npx tsc --noEmit
+npx next typegen && npx tsc --noEmit
 npm test
 npm run build
 ```
