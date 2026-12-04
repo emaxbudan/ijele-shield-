@@ -5,7 +5,7 @@ mod types;
 pub use types::{ContractConfig, DataKey, Error, Policy, PolicyStatus, PoolState, TriggerType};
 
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
+    contract, contractevent, contractimpl, token, Address, BytesN, Env, Symbol, Vec,
 };
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280; // ~1 day
@@ -18,6 +18,68 @@ const MAX_DURATION_SECS: u64 = 7_776_000; // 90 days
 const MAX_LEAD_TIME_SECS: u64 = 604_800; // 7 days
 const SECS_PER_WEEK: u64 = 604_800;
 const MAX_ACTIVE_PAGE_LIMIT: u32 = 50;
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleUpdated {
+    pub new_oracle: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminUpdated {
+    pub new_admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PausedUpdated {
+    pub paused: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeadTimeUpdated {
+    pub lead_time_secs: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpDeposit {
+    #[topic]
+    pub provider: Address,
+    pub amount: i128,
+    pub shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpWithdraw {
+    #[topic]
+    pub provider: Address,
+    pub amount: i128,
+    pub shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyCreated {
+    #[topic]
+    pub policy_id: u64,
+    #[topic]
+    pub holder: Address,
+    pub coverage_amount: i128,
+    pub premium: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyResolved {
+    #[topic]
+    pub policy_id: u64,
+    pub observed_value: i64,
+    pub triggered: bool,
+}
 
 #[contract]
 pub struct ParametricInsuranceContract;
@@ -69,8 +131,7 @@ impl ParametricInsuranceContract {
         env.storage().instance().set(&DataKey::Config, &config);
         Self::bump_instance(&env);
 
-        env.events()
-            .publish((symbol_short!("oracle"), symbol_short!("updated")), new_oracle);
+        OracleUpdated { new_oracle }.publish(&env);
 
         Ok(())
     }
@@ -84,8 +145,7 @@ impl ParametricInsuranceContract {
         env.storage().instance().set(&DataKey::Config, &config);
         Self::bump_instance(&env);
 
-        env.events()
-            .publish((symbol_short!("admin"), symbol_short!("updated")), new_admin);
+        AdminUpdated { new_admin }.publish(&env);
 
         Ok(())
     }
@@ -99,8 +159,7 @@ impl ParametricInsuranceContract {
         env.storage().instance().set(&DataKey::Config, &config);
         Self::bump_instance(&env);
 
-        env.events()
-            .publish((symbol_short!("admin"), symbol_short!("paused")), paused);
+        PausedUpdated { paused }.publish(&env);
 
         Ok(())
     }
@@ -118,10 +177,7 @@ impl ParametricInsuranceContract {
         env.storage().instance().set(&DataKey::Config, &config);
         Self::bump_instance(&env);
 
-        env.events().publish(
-            (symbol_short!("admin"), symbol_short!("leadtime")),
-            lead_time_secs,
-        );
+        LeadTimeUpdated { lead_time_secs }.publish(&env);
 
         Ok(())
     }
@@ -162,7 +218,7 @@ impl ParametricInsuranceContract {
         }
 
         let token_client = token::Client::new(&env, &config.token);
-        token_client.transfer(&provider, &env.current_contract_address(), &amount);
+        token_client.transfer(&provider, env.current_contract_address(), &amount);
 
         let prev_shares = Self::get_lp_shares(env.clone(), provider.clone());
         let new_shares = prev_shares
@@ -180,10 +236,12 @@ impl ParametricInsuranceContract {
             .ok_or(Error::ArithmeticOverflow)?;
         Self::save_pool(&env, &pool);
 
-        env.events().publish(
-            (symbol_short!("lp"), symbol_short!("deposit")),
-            (provider, amount, shares),
-        );
+        LpDeposit {
+            provider,
+            amount,
+            shares,
+        }
+        .publish(&env);
 
         Ok(shares)
     }
@@ -237,10 +295,12 @@ impl ParametricInsuranceContract {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&env.current_contract_address(), &provider, &amount);
 
-        env.events().publish(
-            (symbol_short!("lp"), symbol_short!("withdraw")),
-            (provider, amount, shares),
-        );
+        LpWithdraw {
+            provider,
+            amount,
+            shares,
+        }
+        .publish(&env);
 
         Ok(amount)
     }
@@ -342,7 +402,7 @@ impl ParametricInsuranceContract {
         }
 
         let token_client = token::Client::new(&env, &config.token);
-        token_client.transfer(&holder, &env.current_contract_address(), &premium);
+        token_client.transfer(&holder, env.current_contract_address(), &premium);
 
         pool.total_policies = pool
             .total_policies
@@ -395,10 +455,13 @@ impl ParametricInsuranceContract {
         Self::save_policy(&env, &policy);
         Self::append_user_policy(&env, &holder, policy_id);
 
-        env.events().publish(
-            (symbol_short!("policy"), symbol_short!("created")),
-            (policy_id, holder, coverage_amount, premium),
-        );
+        PolicyCreated {
+            policy_id,
+            holder,
+            coverage_amount,
+            premium,
+        }
+        .publish(&env);
 
         Ok(policy_id)
     }
@@ -470,7 +533,11 @@ impl ParametricInsuranceContract {
                 .ok_or(Error::ArithmeticOverflow)?;
 
             let token_client = token::Client::new(&env, &config.token);
-            token_client.transfer(&env.current_contract_address(), &policy.holder, &policy.payout);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &policy.holder,
+                &policy.payout,
+            );
         } else {
             policy.status = PolicyStatus::ExpiredNoClaim;
         }
@@ -478,10 +545,12 @@ impl ParametricInsuranceContract {
         Self::save_policy(&env, &policy);
         Self::save_pool(&env, &pool);
 
-        env.events().publish(
-            (symbol_short!("policy"), symbol_short!("resolved")),
-            (policy_id, observed_value, triggered),
-        );
+        PolicyResolved {
+            policy_id,
+            observed_value,
+            triggered,
+        }
+        .publish(&env);
 
         Ok(policy.status)
     }
